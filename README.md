@@ -112,6 +112,17 @@ MCP Server for the kDrive API.
     - Visit the [API Token page](https://manager.infomaniak.com/v3/ng/accounts/token/list)
     - Choose "drive" scope
 
+### Streamable HTTP multi-comptes (Vibe Work)
+
+L’adaptateur HTTP (`dist/http.js`) ne lit aucune variable `KDRIVE_TOKEN`, `KDRIVE_ID` ou `MCP_AUTH_TOKEN`. Il utilise l’authentification HTTP Basic de chaque requête :
+
+- nom d’utilisateur : l’ID du kDrive ;
+- mot de passe : le jeton kDrive avec le scope `drive`.
+
+Dans Vibe Work, ajoutez un **Custom MCP Connector** avec l’URL `/mcp` du serveur. Lorsque Vibe détecte l’authentification, choisissez **Basic Auth** et saisissez ces deux valeurs. Chaque connecteur peut ainsi utiliser un compte kDrive différent, sans identifiants stockés dans Manufact.
+
+Le serveur lance un processus stdio isolé par requête HTTP et le ferme à la fin de la réponse. Les identifiants ne sont ni mis en cache ni écrits dans les logs par l’adaptateur. Ils transitent néanmoins par Vibe et par l’infrastructure qui héberge l’adaptateur, y compris Manufact ; HTTPS est donc obligatoire.
+
 ### Usage with Claude Desktop
 
 Add the following to your `claude_desktop_config.json`:

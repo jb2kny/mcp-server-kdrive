@@ -6,7 +6,10 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const entry = path.join(__dirname, "..", "dist", "http.js");
-const authToken = "http-adapter-test-token";
+
+function basic(driveId, token) {
+    return `Basic ${Buffer.from(`${driveId}:${token}`, "utf8").toString("base64")}`;
+}
 
 async function waitForHealth(baseUrl, child, getLogs) {
     const deadline = Date.now() + 10000;
@@ -23,28 +26,27 @@ async function waitForHealth(baseUrl, child, getLogs) {
     throw new Error(`HTTP adapter did not become healthy:\n${getLogs()}`);
 }
 
-test("streamable HTTP adapter exposes MCP and protects sensitive calls", async () => {
+test("multi-account HTTP adapter requires per-request Basic Auth and no central kDrive env", async () => {
     const port = 20000 + Math.floor(Math.random() * 20000);
     const baseUrl = `http://127.0.0.1:${port}`;
+    const env = { ...process.env, PORT: String(port) };
+    delete env.KDRIVE_TOKEN;
+    delete env.KDRIVE_ID;
+    delete env.MCP_AUTH_TOKEN;
+
     const child = spawn(process.execPath, [entry], {
-        env: {
-            ...process.env,
-            PORT: String(port),
-            KDRIVE_TOKEN: "test-token",
-            KDRIVE_ID: "1",
-            MCP_AUTH_TOKEN: authToken,
-        },
+        env,
         stdio: ["ignore", "ignore", "pipe"],
     });
     let logs = "";
     child.stderr.on("data", (chunk) => { logs += chunk.toString(); });
 
-    const post = async (body, authenticated = false) => {
+    const post = async (body, authorization) => {
         const headers = {
             "Content-Type": "application/json",
             Accept: "application/json, text/event-stream",
         };
-        if (authenticated) headers.Authorization = `Bearer ${authToken}`;
+        if (authorization) headers.Authorization = authorization;
         const response = await fetch(`${baseUrl}/mcp`, {
             method: "POST",
             headers,
@@ -61,7 +63,7 @@ test("streamable HTTP adapter exposes MCP and protects sensitive calls", async (
     try {
         await waitForHealth(baseUrl, child, () => logs);
 
-        const initialized = await post({
+        const initializeBody = {
             jsonrpc: "2.0",
             id: 1,
             method: "initialize",
@@ -70,11 +72,33 @@ test("streamable HTTP adapter exposes MCP and protects sensitive calls", async (
                 capabilities: {},
                 clientInfo: { name: "http-adapter-test", version: "1.0.0" },
             },
-        });
+        };
+
+        const unauthorizedInitialize = await post(initializeBody);
+        assert.equal(unauthorizedInitialize.response.status, 401);
+        assert.match(unauthorizedInitialize.response.headers.get("www-authenticate") ?? "", /Basic/i);
+
+        const discovery = await fetch(`${baseUrl}/mcp`);
+        assert.equal(discovery.status, 401);
+        assert.match(discovery.headers.get("www-authenticate") ?? "", /Basic/i);
+
+        const initialized = await post(initializeBody, basic("123", "test:token"));
         assert.equal(initialized.response.status, 200, JSON.stringify(initialized.payload));
         assert.equal(initialized.payload.result.serverInfo.name, "kDrive MCP Server");
 
-        const tools = await post({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+        const notification = await post({
+            jsonrpc: "2.0",
+            method: "notifications/initialized",
+        }, basic("123", "test:token"));
+        assert.ok([200, 202].includes(notification.response.status), JSON.stringify(notification.payload));
+
+        // A different account can use the same server without any shared configuration.
+        const tools = await post({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/list",
+            params: {},
+        }, basic("456", "another-token"));
         assert.equal(tools.response.status, 200, JSON.stringify(tools.payload));
         assert.ok(Array.isArray(tools.payload.result.tools));
         assert.ok(tools.payload.result.tools.some((tool) => tool.name === "kdrive_search"));
@@ -92,7 +116,7 @@ test("streamable HTTP adapter exposes MCP and protects sensitive calls", async (
             id: 4,
             method: "tools/call",
             params: { name: "diagnostic_unknown_tool", arguments: {} },
-        }, true);
+        }, basic("456", "another-token"));
         assert.equal(forwarded.response.status, 200, JSON.stringify(forwarded.payload));
         assert.ok(forwarded.payload.error || forwarded.payload.result, "authenticated call should reach the stdio server");
     } finally {
