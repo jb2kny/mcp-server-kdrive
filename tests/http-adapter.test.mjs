@@ -1,0 +1,105 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const entry = path.join(__dirname, "..", "dist", "http.js");
+const authToken = "http-adapter-test-token";
+
+async function waitForHealth(baseUrl, child, getLogs) {
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+        if (child.exitCode !== null) {
+            throw new Error(`HTTP adapter exited early:\n${getLogs()}`);
+        }
+        try {
+            const response = await fetch(`${baseUrl}/health`);
+            if (response.status === 200) return;
+        } catch {}
+        await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    throw new Error(`HTTP adapter did not become healthy:\n${getLogs()}`);
+}
+
+test("streamable HTTP adapter exposes MCP and protects sensitive calls", async () => {
+    const port = 20000 + Math.floor(Math.random() * 20000);
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const child = spawn(process.execPath, [entry], {
+        env: {
+            ...process.env,
+            PORT: String(port),
+            KDRIVE_TOKEN: "test-token",
+            KDRIVE_ID: "1",
+            MCP_AUTH_TOKEN: authToken,
+        },
+        stdio: ["ignore", "ignore", "pipe"],
+    });
+    let logs = "";
+    child.stderr.on("data", (chunk) => { logs += chunk.toString(); });
+
+    const post = async (body, authenticated = false) => {
+        const headers = {
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+        };
+        if (authenticated) headers.Authorization = `Bearer ${authToken}`;
+        const response = await fetch(`${baseUrl}/mcp`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(body),
+        });
+        const text = await response.text();
+        let payload = null;
+        if (text) {
+            try { payload = JSON.parse(text); } catch { payload = text; }
+        }
+        return { response, payload };
+    };
+
+    try {
+        await waitForHealth(baseUrl, child, () => logs);
+
+        const initialized = await post({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: {
+                protocolVersion: "2024-11-05",
+                capabilities: {},
+                clientInfo: { name: "http-adapter-test", version: "1.0.0" },
+            },
+        });
+        assert.equal(initialized.response.status, 200, JSON.stringify(initialized.payload));
+        assert.equal(initialized.payload.result.serverInfo.name, "kDrive MCP Server");
+
+        const tools = await post({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+        assert.equal(tools.response.status, 200, JSON.stringify(tools.payload));
+        assert.ok(Array.isArray(tools.payload.result.tools));
+        assert.ok(tools.payload.result.tools.some((tool) => tool.name === "kdrive_search"));
+
+        const unauthorized = await post({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: { name: "diagnostic_unknown_tool", arguments: {} },
+        });
+        assert.equal(unauthorized.response.status, 401);
+
+        const forwarded = await post({
+            jsonrpc: "2.0",
+            id: 4,
+            method: "tools/call",
+            params: { name: "diagnostic_unknown_tool", arguments: {} },
+        }, true);
+        assert.equal(forwarded.response.status, 200, JSON.stringify(forwarded.payload));
+        assert.ok(forwarded.payload.error || forwarded.payload.result, "authenticated call should reach the stdio server");
+    } finally {
+        if (child.exitCode === null) {
+            const exited = new Promise((resolve) => child.once("exit", resolve));
+            child.kill("SIGTERM");
+            await exited;
+        }
+    }
+});
