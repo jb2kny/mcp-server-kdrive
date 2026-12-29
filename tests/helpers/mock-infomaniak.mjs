@@ -26,7 +26,7 @@ globalThis.fetch = async (input, init) => {
     }
 
     const expectedToken = url.pathname.startsWith("/3/drive/123/")
-        ? "valid-token-one"
+        ? "valid.token-one"
         : url.pathname.startsWith("/3/drive/456/")
             ? "valid-token-two"
             : null;

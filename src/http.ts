@@ -52,38 +52,28 @@ class HttpError extends Error {
     }
 }
 
-// Basic Auth keeps each kDrive account in its own Vibe connector:
-// username = kDrive ID, password = kDrive token. Nothing is cached or persisted here.
-function readBasicCredentials(req: IncomingMessage): KDriveCredentials | null {
+// Bearer Auth keeps each kDrive account in its own Vibe connector.
+// Credential format: <numeric kDrive ID>.<kDrive token>. Only the first dot separates them.
+// Nothing is cached or persisted here.
+function readBearerCredentials(req: IncomingMessage): KDriveCredentials | null {
     const header = req.headers.authorization;
     if (typeof header !== "string") {
         return null;
     }
 
-    const match = /^Basic\s+([A-Za-z0-9+/]+={0,2})$/i.exec(header.trim());
-    const encoded = match?.[1];
-    if (!encoded) {
+    const match = /^Bearer\s+([A-Za-z0-9\-._~+/]+={0,2})$/i.exec(header.trim());
+    const credential = match?.[1];
+    if (!credential || credential.length > 8192 || /[\r\n\0]/.test(credential)) {
         return null;
     }
 
-    let decoded: string;
-    try {
-        const buffer = Buffer.from(encoded, "base64");
-        if (buffer.length === 0 || buffer.length > 8192) {
-            return null;
-        }
-        decoded = buffer.toString("utf8");
-    } catch {
+    const separator = credential.indexOf(".");
+    if (separator <= 0) {
         return null;
     }
 
-    const separator = decoded.indexOf(":");
-    if (separator <= 0 || /[\r\n\0]/.test(decoded)) {
-        return null;
-    }
-
-    const driveId = decoded.slice(0, separator);
-    const token = decoded.slice(separator + 1);
+    const driveId = credential.slice(0, separator);
+    const token = credential.slice(separator + 1);
     if (!/^\d+$/.test(driveId) || driveId.length > 128 || !token || token.length > 4096) {
         return null;
     }
@@ -101,7 +91,7 @@ function sendJson(res: ServerResponse, statusCode: number, payload: unknown): vo
 }
 
 function sendUnauthorized(res: ServerResponse): void {
-    res.setHeader("WWW-Authenticate", "Basic realm=\"kdrive\", charset=\"UTF-8\"");
+    res.setHeader("WWW-Authenticate", "Bearer realm=\"kdrive\"");
     sendJson(res, 401, {
         jsonrpc: "2.0",
         error: { code: -32001, message: "Unauthorized" },
@@ -139,7 +129,7 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
 }
 
 async function authenticateRequest(req: IncomingMessage): Promise<AuthenticationResult> {
-    const credentials = readBasicCredentials(req);
+    const credentials = readBearerCredentials(req);
     if (!credentials) {
         return { status: "unauthorized" };
     }
@@ -281,7 +271,7 @@ function createHttpServer() {
                 return;
             }
 
-            // A Basic challenge on discovery requests lets MCP clients detect auth.
+            // A Bearer challenge on discovery requests lets MCP clients detect auth.
             if (req.method !== "POST") {
                 const authentication = await authenticateRequest(req);
                 if (authentication.status === "unauthorized") {
