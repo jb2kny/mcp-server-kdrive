@@ -8,13 +8,16 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import {
     CallToolRequestSchema,
     CompleteRequestSchema,
+    ErrorCode,
     GetPromptRequestSchema,
     ListPromptsRequestSchema,
     ListResourcesRequestSchema,
     ListResourceTemplatesRequestSchema,
     ListToolsRequestSchema,
+    McpError,
     ReadResourceRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
+import { KdriveClient } from "./kdrive-client.js";
 
 const require = createRequire(import.meta.url);
 const { version } = require("../package.json") as { version: string };
@@ -27,10 +30,21 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) {
 const MAX_BODY_BYTES = 50 * 1024 * 1024;
 const MAX_STDIO_BUFFER_BYTES = 100 * 1024 * 1024;
 
+const DISABLED_HTTP_TOOLS: ReadonlySet<string> = new Set([
+    "kdrive_delete",
+    "kdrive_share_link",
+    "kdrive_share_access",
+]);
+
 interface KDriveCredentials {
     driveId: string;
     token: string;
 }
+
+type AuthenticationResult =
+    | { status: "authenticated"; credentials: KDriveCredentials }
+    | { status: "unauthorized" }
+    | { status: "unavailable" };
 
 class HttpError extends Error {
     constructor(public readonly statusCode: number, message: string) {
@@ -95,6 +109,14 @@ function sendUnauthorized(res: ServerResponse): void {
     });
 }
 
+function sendAuthenticationUnavailable(res: ServerResponse): void {
+    sendJson(res, 503, {
+        jsonrpc: "2.0",
+        error: { code: -32000, message: "Authentication service unavailable" },
+        id: null,
+    });
+}
+
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
     const chunks: Buffer[] = [];
     let size = 0;
@@ -116,6 +138,23 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
     }
 }
 
+async function authenticateRequest(req: IncomingMessage): Promise<AuthenticationResult> {
+    const credentials = readBasicCredentials(req);
+    if (!credentials) {
+        return { status: "unauthorized" };
+    }
+
+    const validation = await new KdriveClient(
+        credentials.token,
+        credentials.driveId,
+    ).validateCredentials();
+
+    if (validation === "valid") {
+        return { status: "authenticated", credentials };
+    }
+    return { status: validation === "invalid" ? "unauthorized" : "unavailable" };
+}
+
 function createProxyServer(client: Client): Server {
     const server = new Server(
         { name: "kDrive MCP Server", version },
@@ -129,8 +168,19 @@ function createProxyServer(client: Client): Server {
         },
     );
 
-    server.setRequestHandler(ListToolsRequestSchema, (request) => client.listTools(request.params));
-    server.setRequestHandler(CallToolRequestSchema, (request) => client.callTool(request.params));
+    server.setRequestHandler(ListToolsRequestSchema, async (request) => {
+        const result = await client.listTools(request.params);
+        return {
+            ...result,
+            tools: result.tools.filter((tool) => !DISABLED_HTTP_TOOLS.has(tool.name)),
+        };
+    });
+    server.setRequestHandler(CallToolRequestSchema, async (request) => {
+        if (DISABLED_HTTP_TOOLS.has(request.params.name)) {
+            throw new McpError(ErrorCode.MethodNotFound, "Tool disabled by security policy");
+        }
+        return client.callTool(request.params);
+    });
     server.setRequestHandler(ListPromptsRequestSchema, (request) => client.listPrompts(request.params));
     server.setRequestHandler(GetPromptRequestSchema, (request) => client.getPrompt(request.params));
     server.setRequestHandler(ListResourcesRequestSchema, (request) => client.listResources(request.params));
@@ -167,14 +217,18 @@ async function connectKdriveClient(credentials: KDriveCredentials): Promise<Clie
 }
 
 async function handleMcpPost(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const credentials = readBasicCredentials(req);
-    if (!credentials) {
+    const authentication = await authenticateRequest(req);
+    if (authentication.status === "unauthorized") {
         sendUnauthorized(res);
+        return;
+    }
+    if (authentication.status === "unavailable") {
+        sendAuthenticationUnavailable(res);
         return;
     }
 
     const body = await readJsonBody(req);
-    const client = await connectKdriveClient(credentials);
+    const client = await connectKdriveClient(authentication.credentials);
     let server: Server | null = null;
     let transport: StreamableHTTPServerTransport | null = null;
     let closed = false;
@@ -229,8 +283,13 @@ function createHttpServer() {
 
             // A Basic challenge on discovery requests lets MCP clients detect auth.
             if (req.method !== "POST") {
-                if (!readBasicCredentials(req)) {
+                const authentication = await authenticateRequest(req);
+                if (authentication.status === "unauthorized") {
                     sendUnauthorized(res);
+                    return;
+                }
+                if (authentication.status === "unavailable") {
+                    sendAuthenticationUnavailable(res);
                     return;
                 }
                 res.setHeader("Allow", "POST");

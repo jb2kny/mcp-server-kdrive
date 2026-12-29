@@ -1,3 +1,7 @@
+export type KdriveCredentialValidation = "valid" | "invalid" | "unavailable";
+
+const AUTH_VALIDATION_TIMEOUT_MS = 10_000;
+
 export class KdriveClient {
     private readonly token: string;
     private readonly driveId: string;
@@ -10,6 +14,35 @@ export class KdriveClient {
             Authorization: `Bearer ${token}`,
             "Content-Type": "application/json",
         };
+    }
+
+    async validateCredentials(): Promise<KdriveCredentialValidation> {
+        try {
+            const response = await fetch(
+                `https://api.infomaniak.com/3/drive/${this.driveId}/files/1/files`,
+                {
+                    headers: this.headers,
+                    signal: AbortSignal.timeout(AUTH_VALIDATION_TIMEOUT_MS),
+                },
+            );
+
+            if (
+                response.status >= 400 &&
+                response.status < 500 &&
+                response.status !== 408 &&
+                response.status !== 429
+            ) {
+                return "invalid";
+            }
+            if (!response.ok) {
+                return "unavailable";
+            }
+
+            const payload = await response.json() as { result?: unknown };
+            return payload.result === "success" ? "valid" : "invalid";
+        } catch {
+            return "unavailable";
+        }
     }
 
     async search(query: string, options?: { directory_id?: number; depth?: string }): Promise<any> {
