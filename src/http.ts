@@ -1,5 +1,4 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { timingSafeEqual } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -20,33 +19,18 @@ import {
 const require = createRequire(import.meta.url);
 const { version } = require("../package.json") as { version: string };
 
-function requiredEnv(name: string): string {
-    const value = process.env[name];
-    if (!value) {
-        throw new Error(`Missing required environment variable: ${name}`);
-    }
-    return value;
-}
-
-const token = requiredEnv("KDRIVE_TOKEN");
-const driveId = requiredEnv("KDRIVE_ID");
-const authToken = requiredEnv("MCP_AUTH_TOKEN");
-
 const port = Number.parseInt(process.env.PORT ?? "3000", 10);
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error("PORT must be a valid TCP port");
 }
 
 const MAX_BODY_BYTES = 50 * 1024 * 1024;
-const PUBLIC_METHODS = new Set([
-    "initialize",
-    "notifications/initialized",
-    "notifications/cancelled",
-    "ping",
-    "tools/list",
-    "prompts/list",
-    "resources/templates/list",
-]);
+const MAX_STDIO_BUFFER_BYTES = 100 * 1024 * 1024;
+
+interface KDriveCredentials {
+    driveId: string;
+    token: string;
+}
 
 class HttpError extends Error {
     constructor(public readonly statusCode: number, message: string) {
@@ -54,38 +38,43 @@ class HttpError extends Error {
     }
 }
 
-function methodOf(body: unknown): string | undefined {
-    if (typeof body !== "object" || body === null || Array.isArray(body)) {
-        return undefined;
-    }
-    const method = (body as { method?: unknown }).method;
-    return typeof method === "string" ? method : undefined;
-}
-
-function isPublicBody(body: unknown): boolean {
-    if (Array.isArray(body)) {
-        return body.length > 0 && body.every((item) => {
-            const method = methodOf(item);
-            return method !== undefined && PUBLIC_METHODS.has(method);
-        });
-    }
-    const method = methodOf(body);
-    return method !== undefined && PUBLIC_METHODS.has(method);
-}
-
-function isAuthorized(req: IncomingMessage): boolean {
+// Basic Auth keeps each kDrive account in its own Vibe connector:
+// username = kDrive ID, password = kDrive token. Nothing is cached or persisted here.
+function readBasicCredentials(req: IncomingMessage): KDriveCredentials | null {
     const header = req.headers.authorization;
     if (typeof header !== "string") {
-        return false;
+        return null;
     }
-    const match = /^Bearer\s+(.+)$/i.exec(header);
-    const receivedToken = match?.[1];
-    if (!receivedToken) {
-        return false;
+
+    const match = /^Basic\s+([A-Za-z0-9+/]+={0,2})$/i.exec(header.trim());
+    const encoded = match?.[1];
+    if (!encoded) {
+        return null;
     }
-    const received = Buffer.from(receivedToken);
-    const expected = Buffer.from(authToken);
-    return received.length === expected.length && timingSafeEqual(received, expected);
+
+    let decoded: string;
+    try {
+        const buffer = Buffer.from(encoded, "base64");
+        if (buffer.length === 0 || buffer.length > 8192) {
+            return null;
+        }
+        decoded = buffer.toString("utf8");
+    } catch {
+        return null;
+    }
+
+    const separator = decoded.indexOf(":");
+    if (separator <= 0 || /[\r\n\0]/.test(decoded)) {
+        return null;
+    }
+
+    const driveId = decoded.slice(0, separator);
+    const token = decoded.slice(separator + 1);
+    if (!/^\d+$/.test(driveId) || driveId.length > 128 || !token || token.length > 4096) {
+        return null;
+    }
+
+    return { driveId, token };
 }
 
 function sendJson(res: ServerResponse, statusCode: number, payload: unknown): void {
@@ -95,6 +84,15 @@ function sendJson(res: ServerResponse, statusCode: number, payload: unknown): vo
     }
     res.writeHead(statusCode, { "Content-Type": "application/json; charset=utf-8" });
     res.end(JSON.stringify(payload));
+}
+
+function sendUnauthorized(res: ServerResponse): void {
+    res.setHeader("WWW-Authenticate", "Basic realm=\"kdrive\", charset=\"UTF-8\"");
+    sendJson(res, 401, {
+        jsonrpc: "2.0",
+        error: { code: -32001, message: "Unauthorized" },
+        id: null,
+    });
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
@@ -143,37 +141,73 @@ function createProxyServer(client: Client): Server {
     return server;
 }
 
-async function handleMcpPost(req: IncomingMessage, res: ServerResponse, client: Client): Promise<void> {
-    const body = await readJsonBody(req);
+async function connectKdriveClient(credentials: KDriveCredentials): Promise<Client> {
+    const client = new Client(
+        { name: "kDrive HTTP adapter", version },
+        { capabilities: {} },
+    );
+    const stdioTransport = new StdioClientTransport({
+        command: process.execPath,
+        args: [fileURLToPath(new URL("./index.js", import.meta.url))],
+        env: {
+            KDRIVE_TOKEN: credentials.token,
+            KDRIVE_ID: credentials.driveId,
+        },
+        stderr: "inherit",
+        maxBufferSize: MAX_STDIO_BUFFER_BYTES,
+    });
 
-    // Discovery and health checks stay public. Actions and file contents always require a bearer token.
-    if (!isPublicBody(body) && !isAuthorized(req)) {
-        res.setHeader("WWW-Authenticate", "Bearer realm=\"mcp\"");
-        sendJson(res, 401, {
-            jsonrpc: "2.0",
-            error: { code: -32001, message: "Unauthorized" },
-            id: null,
-        });
+    try {
+        await client.connect(stdioTransport);
+        return client;
+    } catch (error) {
+        await client.close().catch(() => {});
+        throw error;
+    }
+}
+
+async function handleMcpPost(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const credentials = readBasicCredentials(req);
+    if (!credentials) {
+        sendUnauthorized(res);
         return;
     }
 
-    // A fresh server and transport per request avoid sharing protocol state between clients.
-    const server = createProxyServer(client);
-    const transport = new StreamableHTTPServerTransport({
-        sessionIdGenerator: undefined,
-        enableJsonResponse: true,
-    });
+    const body = await readJsonBody(req);
+    const client = await connectKdriveClient(credentials);
+    let server: Server | null = null;
+    let transport: StreamableHTTPServerTransport | null = null;
+    let closed = false;
 
-    res.on("close", () => {
-        void transport.close().catch(() => {});
-        void server.close().catch(() => {});
-    });
+    // Each request gets an isolated stdio process. Closing the response closes that
+    // process, so credentials from different kDrive accounts are never shared.
+    const closeRequest = (): void => {
+        if (closed) return;
+        closed = true;
+        if (transport) void transport.close().catch(() => {});
+        if (server) void server.close().catch(() => {});
+        void client.close().catch(() => {});
+    };
+    res.on("close", closeRequest);
 
-    await server.connect(transport);
-    await transport.handleRequest(req, res, body);
+    try {
+        server = createProxyServer(client);
+        transport = new StreamableHTTPServerTransport({
+            sessionIdGenerator: undefined,
+            enableJsonResponse: true,
+        });
+        await server.connect(transport);
+        await transport.handleRequest(req, res, body);
+        if (res.writableFinished) {
+            closeRequest();
+        }
+    } catch (error) {
+        closeRequest();
+        throw error;
+    }
 }
 
-function createHttpServer(client: Client) {
+function createHttpServer() {
     return createServer(async (req, res) => {
         try {
             const url = new URL(req.url ?? "/", "http://localhost");
@@ -184,12 +218,7 @@ function createHttpServer(client: Client) {
                     sendJson(res, 405, { error: "Method not allowed" });
                     return;
                 }
-                try {
-                    await client.ping();
-                    sendJson(res, 200, { status: "ok" });
-                } catch {
-                    sendJson(res, 503, { status: "unavailable" });
-                }
+                sendJson(res, 200, { status: "ok" });
                 return;
             }
 
@@ -198,7 +227,12 @@ function createHttpServer(client: Client) {
                 return;
             }
 
+            // A Basic challenge on discovery requests lets MCP clients detect auth.
             if (req.method !== "POST") {
+                if (!readBasicCredentials(req)) {
+                    sendUnauthorized(res);
+                    return;
+                }
                 res.setHeader("Allow", "POST");
                 sendJson(res, 405, {
                     jsonrpc: "2.0",
@@ -208,11 +242,13 @@ function createHttpServer(client: Client) {
                 return;
             }
 
-            await handleMcpPost(req, res, client);
+            await handleMcpPost(req, res);
         } catch (error) {
             const statusCode = error instanceof HttpError ? error.statusCode : 500;
-            const message = error instanceof Error ? error.message : "Internal server error";
-            console.error("Error handling HTTP request:", message);
+            const message = error instanceof HttpError ? error.message : "Internal server error";
+            if (statusCode >= 500) {
+                console.error("Error handling HTTP request:", error instanceof Error ? error.message : error);
+            }
             if (!res.headersSent) {
                 sendJson(res, statusCode, {
                     jsonrpc: "2.0",
@@ -227,25 +263,7 @@ function createHttpServer(client: Client) {
 }
 
 async function main(): Promise<void> {
-    const client = new Client(
-        { name: "kDrive HTTP adapter", version },
-        { capabilities: {} },
-    );
-
-    const stdioTransport = new StdioClientTransport({
-        command: process.execPath,
-        args: [fileURLToPath(new URL("./index.js", import.meta.url))],
-        env: {
-            KDRIVE_TOKEN: token,
-            KDRIVE_ID: driveId,
-        },
-        stderr: "inherit",
-        maxBufferSize: 100 * 1024 * 1024,
-    });
-
-    await client.connect(stdioTransport);
-
-    const httpServer = createHttpServer(client);
+    const httpServer = createHttpServer();
     await new Promise<void>((resolve, reject) => {
         httpServer.once("error", reject);
         httpServer.listen(port, "0.0.0.0", () => {
@@ -254,19 +272,18 @@ async function main(): Promise<void> {
         });
     });
 
-    console.error(`kDrive MCP Streamable HTTP adapter listening on 0.0.0.0:${port}/mcp`);
+    console.error(`kDrive multi-account Streamable HTTP adapter listening on 0.0.0.0:${port}/mcp`);
 
     let shuttingDown = false;
-    const shutdown = async (): Promise<void> => {
+    const shutdown = (): void => {
         if (shuttingDown) return;
         shuttingDown = true;
-        await new Promise<void>((resolve) => httpServer.close(() => resolve()));
-        await client.close();
-        process.exit(0);
+        httpServer.close(() => process.exit(0));
+        setTimeout(() => process.exit(0), 10000).unref();
     };
 
-    process.on("SIGINT", () => void shutdown());
-    process.on("SIGTERM", () => void shutdown());
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
 }
 
 main().catch((error) => {
