@@ -20,14 +20,17 @@ import {
 const require = createRequire(import.meta.url);
 const { version } = require("../package.json") as { version: string };
 
-const token = process.env.KDRIVE_TOKEN;
-const driveId = process.env.KDRIVE_ID;
-const authToken = process.env.MCP_AUTH_TOKEN;
-
-if (!token || !driveId || !authToken) {
-    console.error("Please set KDRIVE_TOKEN, KDRIVE_ID and MCP_AUTH_TOKEN environment variables");
-    process.exit(1);
+function requiredEnv(name: string): string {
+    const value = process.env[name];
+    if (!value) {
+        throw new Error(`Missing required environment variable: ${name}`);
+    }
+    return value;
 }
+
+const token = requiredEnv("KDRIVE_TOKEN");
+const driveId = requiredEnv("KDRIVE_ID");
+const authToken = requiredEnv("MCP_AUTH_TOKEN");
 
 const port = Number.parseInt(process.env.PORT ?? "3000", 10);
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -76,10 +79,11 @@ function isAuthorized(req: IncomingMessage): boolean {
         return false;
     }
     const match = /^Bearer\s+(.+)$/i.exec(header);
-    if (!match) {
+    const receivedToken = match?.[1];
+    if (!receivedToken) {
         return false;
     }
-    const received = Buffer.from(match[1]);
+    const received = Buffer.from(receivedToken);
     const expected = Buffer.from(authToken);
     return received.length === expected.length && timingSafeEqual(received, expected);
 }
