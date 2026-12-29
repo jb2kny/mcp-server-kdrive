@@ -121,7 +121,11 @@ L’adaptateur HTTP (`dist/http.js`) ne lit aucune variable `KDRIVE_TOKEN`, `KDR
 
 Dans Vibe Work, ajoutez un **Custom MCP Connector** avec l’URL `/mcp` du serveur. Lorsque Vibe détecte l’authentification, choisissez **Basic Auth** et saisissez ces deux valeurs. Chaque connecteur peut ainsi utiliser un compte kDrive différent, sans identifiants stockés dans Manufact.
 
-Le serveur lance un processus stdio isolé par requête HTTP et le ferme à la fin de la réponse. Les identifiants ne sont ni mis en cache ni écrits dans les logs par l’adaptateur. Ils transitent néanmoins par Vibe et par l’infrastructure qui héberge l’adaptateur, y compris Manufact ; HTTPS est donc obligatoire.
+Avant de lancer le processus stdio, l’adaptateur valide le couple auprès d’Infomaniak avec un GET en lecture sur le dossier racine (`/3/drive/{drive_id}/files/1/files`). Un jeton invalide reçoit une réponse 401. Si la validation ne peut pas aboutir, la requête reçoit une réponse 503 et aucun processus n’est lancé.
+
+Par politique de sécurité, l’adaptateur HTTP masque dans `tools/list` et refuse dans `tools/call` les outils `kdrive_delete`, `kdrive_share_link` et `kdrive_share_access`. Les autres outils conservent leur comportement actuel. Ces trois outils restent disponibles dans le serveur stdio autonome.
+
+Après validation des identifiants, le serveur lance un processus stdio isolé par requête HTTP et le ferme à la fin de la réponse. Les identifiants ne sont ni mis en cache ni écrits dans les logs par l’adaptateur. Ils transitent néanmoins par Vibe et par l’infrastructure qui héberge l’adaptateur, y compris Manufact ; HTTPS est donc obligatoire.
 
 ### Usage with Claude Desktop
 
