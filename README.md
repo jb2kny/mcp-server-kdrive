@@ -114,12 +114,15 @@ MCP Server for the kDrive API.
 
 ### Streamable HTTP multi-comptes (Vibe Work)
 
-L’adaptateur HTTP (`dist/http.js`) ne lit aucune variable `KDRIVE_TOKEN`, `KDRIVE_ID` ou `MCP_AUTH_TOKEN`. Il utilise l’authentification HTTP Basic de chaque requête :
+L’adaptateur HTTP (`dist/http.js`) ne lit aucune variable `KDRIVE_TOKEN`, `KDRIVE_ID` ou `MCP_AUTH_TOKEN`. Il utilise un jeton Bearer par requête au format :
 
-- nom d’utilisateur : l’ID du kDrive ;
-- mot de passe : le jeton kDrive avec le scope `drive`.
+```text
+ID_KDRIVE.JETON_KDRIVE
+```
 
-Dans Vibe Work, ajoutez un **Custom MCP Connector** avec l’URL `/mcp` du serveur. Lorsque Vibe détecte l’authentification, choisissez **Basic Auth** et saisissez ces deux valeurs. Chaque connecteur peut ainsi utiliser un compte kDrive différent, sans identifiants stockés dans Manufact.
+Le premier point sépare l’ID du jeton. Les points suivants font partie du jeton. Exemple : `12345.abcdef...`.
+
+Dans Vibe Work, ajoutez un **Custom MCP Connector** avec l’URL `/mcp` du serveur. Lorsque Vibe détecte l’authentification, choisissez **Bearer Token** et saisissez cette valeur unique. Chaque connecteur peut ainsi utiliser un compte kDrive différent, sans identifiants stockés dans Manufact.
 
 Avant de lancer le processus stdio, l’adaptateur valide le couple auprès d’Infomaniak avec un GET en lecture sur le dossier racine (`/3/drive/{drive_id}/files/1/files`). Un jeton invalide reçoit une réponse 401. Si la validation ne peut pas aboutir, la requête reçoit une réponse 503 et aucun processus n’est lancé.
 

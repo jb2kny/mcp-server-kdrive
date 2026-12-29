@@ -8,8 +8,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const entry = path.join(__dirname, "..", "dist", "http.js");
 const mockInfomaniak = path.join(__dirname, "helpers", "mock-infomaniak.mjs");
 
-function basic(driveId, token) {
-    return `Basic ${Buffer.from(`${driveId}:${token}`, "utf8").toString("base64")}`;
+function bearer(driveId, token) {
+    return `Bearer ${driveId}.${token}`;
 }
 
 async function waitForHealth(baseUrl, child, getLogs) {
@@ -27,7 +27,7 @@ async function waitForHealth(baseUrl, child, getLogs) {
     throw new Error(`HTTP adapter did not become healthy:\n${getLogs()}`);
 }
 
-test("HTTP adapter validates credentials and enforces the sensitive-tool policy", async () => {
+test("HTTP adapter validates Bearer credentials and enforces the sensitive-tool policy", async () => {
     const port = 20000 + Math.floor(Math.random() * 20000);
     const baseUrl = `http://127.0.0.1:${port}`;
     const env = { ...process.env, PORT: String(port) };
@@ -77,27 +77,27 @@ test("HTTP adapter validates credentials and enforces the sensitive-tool policy"
 
         const unauthorizedInitialize = await post(initializeBody);
         assert.equal(unauthorizedInitialize.response.status, 401);
-        assert.match(unauthorizedInitialize.response.headers.get("www-authenticate") ?? "", /Basic/i);
+        assert.match(unauthorizedInitialize.response.headers.get("www-authenticate") ?? "", /Bearer/i);
 
         const discovery = await fetch(`${baseUrl}/mcp`);
         assert.equal(discovery.status, 401);
-        assert.match(discovery.headers.get("www-authenticate") ?? "", /Basic/i);
+        assert.match(discovery.headers.get("www-authenticate") ?? "", /Bearer/i);
 
-        const invalidCredentials = await post(initializeBody, basic("123", "wrong-token"));
+        const invalidCredentials = await post(initializeBody, bearer("123", "wrong-token"));
         assert.equal(invalidCredentials.response.status, 401);
-        assert.match(invalidCredentials.response.headers.get("www-authenticate") ?? "", /Basic/i);
+        assert.match(invalidCredentials.response.headers.get("www-authenticate") ?? "", /Bearer/i);
 
-        const unavailableValidation = await post(initializeBody, basic("123", "unavailable-token"));
+        const unavailableValidation = await post(initializeBody, bearer("123", "unavailable-token"));
         assert.equal(unavailableValidation.response.status, 503);
 
-        const initialized = await post(initializeBody, basic("123", "valid-token-one"));
+        const initialized = await post(initializeBody, bearer("123", "valid.token-one"));
         assert.equal(initialized.response.status, 200, JSON.stringify(initialized.payload));
         assert.equal(initialized.payload.result.serverInfo.name, "kDrive MCP Server");
 
         const notification = await post({
             jsonrpc: "2.0",
             method: "notifications/initialized",
-        }, basic("123", "valid-token-one"));
+        }, bearer("123", "valid.token-one"));
         assert.ok([200, 202].includes(notification.response.status), JSON.stringify(notification.payload));
 
         // A different account can use the same server without any shared configuration.
@@ -106,7 +106,7 @@ test("HTTP adapter validates credentials and enforces the sensitive-tool policy"
             id: 2,
             method: "tools/list",
             params: {},
-        }, basic("456", "valid-token-two"));
+        }, bearer("456", "valid-token-two"));
         assert.equal(tools.response.status, 200, JSON.stringify(tools.payload));
         assert.ok(Array.isArray(tools.payload.result.tools));
         assert.ok(tools.payload.result.tools.some((tool) => tool.name === "kdrive_search"));
@@ -128,7 +128,7 @@ test("HTTP adapter validates credentials and enforces the sensitive-tool policy"
             id: 4,
             method: "tools/call",
             params: { name: "diagnostic_unknown_tool", arguments: {} },
-        }, basic("456", "valid-token-two"));
+        }, bearer("456", "valid-token-two"));
         assert.equal(forwarded.response.status, 200, JSON.stringify(forwarded.payload));
         assert.ok(forwarded.payload.error || forwarded.payload.result, "authenticated call should reach the stdio server");
 
@@ -139,7 +139,7 @@ test("HTTP adapter validates credentials and enforces the sensitive-tool policy"
                 id: 10 + index,
                 method: "tools/call",
                 params: { name: toolName, arguments: { file_id: 1 } },
-            }, basic("456", "valid-token-two"));
+            }, bearer("456", "valid-token-two"));
             assert.ok(blocked.payload?.error, `${toolName} must be rejected: ${JSON.stringify(blocked.payload)}`);
             assert.match(blocked.payload.error.message, /disabled by security policy/i);
         }
